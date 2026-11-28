@@ -45,3 +45,13 @@ node_modules/ — npm o‘rnatgan kutubxonalar papkasi (qo‘lda o‘zgartirilma
 uploads/ — xabar bilan yuboriladigan rasm fayllari saqlanadigan papka.
 
 Agar aniq bitta fayl (masalan, runner.ts yoki auth.ts) ichidagi kodni satrma-satr ko‘rib chiqmoqchi bo‘lsangiz, o‘sha fayl nomini ayting.
+
+
+
+src/
+├── types/
+│   └── broadcast.ts      <-- Shu yerga qo'ying
+├── models/
+│   └── broadcastJob.ts   <-- Agar Mongoose sxemasi ham bo'lsa, shu yerda
+└── services/
+    └── broadcastService.ts <-- Yuborish va tarif tekshirish logikasi
