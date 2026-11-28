@@ -41,13 +41,13 @@ app.use(express.json());
 app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 
 async function ensureDefaultAdmin() {
-    const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-    if (!adminEmail) return;
+  const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  if (!adminEmail) return;
 
-    await User.updateOne(
-        { email: adminEmail },
-        { $set: { role: "admin" } }
-    );
+  await User.updateOne(
+    { email: adminEmail },
+    { $set: { role: "admin", plan: "ultra" } }
+  );
 }
 
 app.use("/api/auth", authRoutes);
@@ -59,13 +59,13 @@ app.post("/api/broadcast/browse", browseBroadcastTargetsRoute);
 const port = Number(process.env.PORT) || 4000;
 
 connectDB()
-    .then(async () => {
-        await ensureDefaultAdmin();
-        await restoreActiveTasks();
-        app.listen(port, () => {
-            console.log(`Backend http://localhost:${port} da ishga tushdi`);
-        });
-    })
-    .catch((err) => {
-        console.error("Serverni ishga tushirishda xato:", err);
+  .then(async () => {
+    await ensureDefaultAdmin();
+    await restoreActiveTasks();
+    app.listen(port, () => {
+      console.log(`Backend http://localhost:${port} da ishga tushdi`);
     });
+  })
+  .catch((err) => {
+    console.error("Serverni ishga tushirishda xato:", err);
+  });

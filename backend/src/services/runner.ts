@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { Task, ITask } from "../models/Task";
@@ -10,6 +12,25 @@ export interface NormalizedDialog {
     title: string;
     username: string | null;
     type: "group" | "supergroup" | "channel" | "user";
+}
+
+function resolveLocalMediaPaths(task: any): string[] {
+    const rawList: string[] =
+        Array.isArray(task.images) && task.images.length > 0
+            ? task.images
+            : Array.isArray(task.imagePaths) && task.imagePaths.length > 0
+                ? task.imagePaths
+                : task.imagePath
+                    ? [task.imagePath]
+                    : [];
+
+    return rawList
+        .map((p) => {
+            const clean = String(p).replace(/\\/g, "/").replace(/^\/+/, "");
+            const rel = clean.startsWith("uploads/") ? clean : `uploads/${clean}`;
+            return path.join(process.cwd(), rel);
+        })
+        .filter((fullPath) => fs.existsSync(fullPath));
 }
 
 export function makeTgClient(
@@ -161,22 +182,22 @@ async function executeTaskOnce(taskId: string): Promise<void> {
 
         const rawGroup = String(task.groupId).trim();
         const targetPeer = /^-?\d+$/.test(rawGroup) ? rawGroup : rawGroup;
+        const files = resolveLocalMediaPaths(task);
 
-        const lastMsgs = await client.getMessages(targetPeer, { limit: 1 });
-        const lastText = (lastMsgs[0]?.message || "").trim().toLowerCase();
-
-        const finalText =
-            lastText === "salom" && task.altMessage.trim()
-                ? task.altMessage
-                : task.message;
-
-        if (task.imagePath) {
+        if (files.length > 1) {
             await client.sendMessage(targetPeer, {
-                message: finalText,
-                file: task.imagePath,
+                message: task.message,
+                file: files,
+            });
+        } else if (files.length === 1) {
+            await client.sendMessage(targetPeer, {
+                message: task.message,
+                file: files[0],
             });
         } else {
-            await client.sendMessage(targetPeer, { message: finalText });
+            await client.sendMessage(targetPeer, {
+                message: task.message,
+            });
         }
 
         await Task.findByIdAndUpdate(taskId, { lastSentAt: new Date() });
