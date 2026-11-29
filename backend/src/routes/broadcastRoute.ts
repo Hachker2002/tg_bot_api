@@ -170,9 +170,22 @@ async function fetchTelegramTargetsByPeer(
 export async function browseBroadcastTargetsRoute(req: Request, res: Response) {
   try {
     const sourcePeer = String(req.body?.sourcePeer || req.body?.query || "").trim();
-    const rawPlan = String(req.body?.plan || "pro").toLowerCase() as PlanType;
-    const plan: PlanType = TARIFF_RULES[rawPlan] ? rawPlan : "pro";
-    const rule = TARIFF_RULES[plan];
+    const rawPlan = String(req.body?.plan || "free").toLowerCase();
+    const plan: PlanType =
+      rawPlan === "ultra" || rawPlan === "pro" || rawPlan === "free" ? rawPlan : "free";
+
+    const rule: any = TARIFF_RULES[plan];
+    const isUnlimited = plan === "ultra";
+
+    const maxSelectable = isUnlimited
+      ? Number.MAX_SAFE_INTEGER
+      : Number(rule?.maxTargetsPerRun ?? 1);
+    const maxImages = isUnlimited
+      ? Number.MAX_SAFE_INTEGER
+      : Number(rule?.maxImages ?? 1);
+    const cooldownSec = Math.max(1, Math.round((rule?.cooldownMs ?? 60_000) / 1000));
+    const minIntervalSec = isUnlimited ? 60 : cooldownSec;
+    const maxIntervalSec = 3600;
 
     const { items, telegramConnected, errorMessage } = await fetchTelegramTargetsByPeer(
       req,
@@ -185,9 +198,11 @@ export async function browseBroadcastTargetsRoute(req: Request, res: Response) {
       plan,
       telegramConnected,
       errorMessage,
-      maxSelectable: rule.maxSelectable,
-      minIntervalSec: rule.minIntervalSec,
-      maxIntervalSec: rule.maxIntervalSec,
+      maxSelectable,
+      maxImages,
+      durationDays: rule?.durationDays,
+      minIntervalSec,
+      maxIntervalSec,
       items,
     });
   } catch (err) {

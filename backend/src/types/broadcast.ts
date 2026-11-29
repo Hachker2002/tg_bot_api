@@ -19,7 +19,11 @@ export interface BroadcastTarget {
   kind: TargetKind;
   title?: string;
 }
-
+export interface BroadcastTarget {
+  id: string;
+  title?: string;
+  username?: string | null;
+}
 
 export interface BroadcastJob {
   ownerUserId: string;
@@ -28,4 +32,11 @@ export interface BroadcastJob {
   sentCount: number;
   limitCount: number;
   status: "pending" | "running" | "completed" | "failed";
+}
+export interface TariffRule {
+  plan: PlanType;
+  maxTargetsPerRun: number;
+  maxImages: number;
+  cooldownMs: number;
+  durationDays: number;
 }

@@ -15,20 +15,31 @@ dotenv.config();
 
 const app = express();
 
+// Ruxsat berilgan domenlar
 const allowedOrigins = [
   "https://elon-joyla.netlify.app",
+  "https://elonjoylatg.vercel.app",
   "http://localhost:5173",
   "http://localhost:4173",
+  // .env dagi CORS_ORIGINS orqali qo'shimcha domenlar (vergul bilan ajratiladi)
+  ...(process.env.CORS_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
 ];
+
+// Vercel preview domenlari (elonjoylatg-xxxx.vercel.app)
+const vercelPreview = /^https:\/\/elonjoylatg[a-z0-9-]*\.vercel\.app$/;
 
 app.use(
   cors({
     origin(origin, callback) {
       // curl yoki server-to-server so'rovlarda origin bo'lmasligi mumkin
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || allowedOrigins.includes(origin) || vercelPreview.test(origin)) {
         callback(null, true);
       } else {
-        callback(new Error("CORS ruxsat etilmagan origin: " + origin));
+        console.warn("CORS rad etildi:", origin);
+        callback(null, false);
       }
     },
     credentials: true,

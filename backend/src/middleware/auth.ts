@@ -3,15 +3,30 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { User } from "../models/User";
 
+export type UserPlan = "free" | "pro" | "ultra";
+
 export interface AuthRequest extends Request {
     user?: {
         id: string;
         role: "user" | "admin";
-        plan: "free" | "pro";
+        plan: UserPlan;
     };
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || "dev_secret_key";
+function getJwtSecret(): string {
+    return process.env.JWT_SECRET || "dev_secret_key";
+}
+
+function normalizeRole(raw?: unknown): "user" | "admin" {
+    return raw === "admin" ? "admin" : "user";
+}
+
+function normalizePlan(raw?: unknown): UserPlan {
+    const p = String(raw || "free").trim().toLowerCase();
+    if (p === "ultra" || p === "vip") return "ultra";
+    if (p === "pro") return "pro";
+    return "free";
+}
 
 export function hashPassword(password: string): string {
     const salt = crypto.randomBytes(16).toString("hex");
@@ -29,7 +44,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function signToken(payload: { id: string; role: "user" | "admin" }): string {
-    return jwt.sign(payload, JWT_SECRET, { expiresIn: "7d" });
+    return jwt.sign(payload, getJwtSecret(), { expiresIn: "7d" });
 }
 
 export async function requireAuth(
@@ -37,26 +52,38 @@ export async function requireAuth(
     res: Response,
     next: NextFunction
 ): Promise<void> {
-    try {
-        const header = req.headers.authorization || "";
-        const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-        if (!token) {
-            res.status(401).json({ error: "Token topilmadi" });
-            return;
-        }
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    if (!token) {
+        res.status(401).json({ error: "Token topilmadi" });
+        return;
+    }
 
-        const decoded = jwt.verify(token, JWT_SECRET) as { id: string };
-        const dbUser = await User.findById(decoded.id);
+    let decoded: { id?: string };
+    try {
+        decoded = jwt.verify(token, getJwtSecret()) as { id?: string };
+    } catch {
+        res.status(401).json({ error: "Token yaroqsiz" });
+        return;
+    }
+
+    if (!decoded?.id) {
+        res.status(401).json({ error: "Token yaroqsiz" });
+        return;
+    }
+
+    try {
+        const dbUser: any = await User.findById(decoded.id);
         if (!dbUser) {
             res.status(401).json({ error: "Foydalanuvchi topilmadi" });
             return;
         }
 
-        let effectivePlan: "free" | "pro" = dbUser.plan;
+        let effectivePlan: UserPlan = normalizePlan(dbUser.plan);
         if (
-            dbUser.plan === "pro" &&
+            effectivePlan !== "free" &&
             dbUser.planExpiresAt &&
-            new Date(dbUser.planExpiresAt).getTime() < Date.now()
+            new Date(dbUser.planExpiresAt).getTime() <= Date.now()
         ) {
             dbUser.plan = "free";
             dbUser.planExpiresAt = null;
@@ -66,12 +93,13 @@ export async function requireAuth(
 
         req.user = {
             id: String(dbUser._id),
-            role: dbUser.role,
+            role: normalizeRole(dbUser.role),
             plan: effectivePlan,
         };
         next();
-    } catch {
-        res.status(401).json({ error: "Token yaroqsiz" });
+    } catch (err) {
+        console.error("Auth tekshiruv xatosi:", err);
+        res.status(500).json({ error: "Avtorizatsiyani tekshirishda xato" });
     }
 }
 

@@ -10,7 +10,17 @@ export interface SourceBrowseResult {
   sourcePeer: string;
   plan: PlanType;
   maxSelectable: number;
+  maxImages: number;
+  cooldownMs: number;
+  durationDays: number;
   items: BroadcastTarget[];
+}
+
+function getEffectiveTargetLimit(plan: PlanType, totalCount: number): number {
+  if (plan === "ultra") {
+    return Math.max(totalCount, Number.MAX_SAFE_INTEGER);
+  }
+  return TARIFF_RULES[plan].maxTargetsPerRun;
 }
 
 export function buildSourceBrowseList(
@@ -18,10 +28,15 @@ export function buildSourceBrowseList(
   sourcePeer: string,
   fetchedItems: BroadcastTarget[]
 ): SourceBrowseResult {
+  const rule = TARIFF_RULES[plan];
   return {
     sourcePeer,
     plan,
-    maxSelectable: TARIFF_RULES[plan].maxTargetsPerRun,
+    maxSelectable:
+      plan === "ultra" ? Number.MAX_SAFE_INTEGER : rule.maxTargetsPerRun,
+    maxImages: plan === "ultra" ? Number.MAX_SAFE_INTEGER : rule.maxImages,
+    cooldownMs: plan === "ultra" ? 0 : rule.cooldownMs,
+    durationDays: rule.durationDays,
     items: fetchedItems,
   };
 }
@@ -32,15 +47,16 @@ export function createBroadcastJob(
   sourcePeer: string,
   allTargets: BroadcastTarget[]
 ): BroadcastJob {
-  const rule = TARIFF_RULES[plan];
-  const selectedTargets = allTargets.slice(0, rule.maxTargetsPerRun);
+  const maxAllowed = getEffectiveTargetLimit(plan, allTargets.length);
+  const selectedTargets =
+    plan === "ultra" ? [...allTargets] : allTargets.slice(0, maxAllowed);
 
   return {
     ownerUserId,
     sourcePeer,
     targets: selectedTargets,
     sentCount: 0,
-    limitCount: rule.maxTargetsPerRun,
+    limitCount: maxAllowed,
     status: "pending",
   };
 }
@@ -61,11 +77,11 @@ export function createBroadcastJobFromSelection(
   const job: BroadcastJob = {
     ownerUserId,
     sourcePeer,
-    targets: selected,
+    targets: plan === "ultra" ? selected : selected,
     sentCount: 0,
-    limitCount: maxAllowed,
+    limitCount: plan === "ultra" ? Number.MAX_SAFE_INTEGER : maxAllowed,
     status: "pending",
   };
 
-  return { job, wasTrimmed };
+  return { job, wasTrimmed: plan === "ultra" ? false : wasTrimmed };
 }

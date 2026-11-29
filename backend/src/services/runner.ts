@@ -4,8 +4,11 @@ import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { Task, ITask } from "../models/Task";
 import { User } from "../models/User";
+import { getTariffRule, isPlanExpired } from "../config/tariffs";
 
 const activeTimers = new Map<string, NodeJS.Timeout>();
+const activeWaiters = new Map<string, NodeJS.Timeout>();
+const runningTasks = new Set<string>();
 
 export interface NormalizedDialog {
     id: string;
@@ -14,26 +17,42 @@ export interface NormalizedDialog {
     type: "group" | "supergroup" | "channel" | "user";
 }
 
-function resolveLocalMediaPaths(task: any): string[] {
+function resolveLocalMediaPaths(task: any, maxImages: number): string[] {
+    if (maxImages <= 0) return [];
+
     const rawList: string[] =
-        Array.isArray(task.images) && task.images.length > 0
+        Array.isArray(task?.images) && task.images.length > 0
             ? task.images
-            : Array.isArray(task.imagePaths) && task.imagePaths.length > 0
+            : Array.isArray(task?.imagePaths) && task.imagePaths.length > 0
                 ? task.imagePaths
-                : task.imagePath
+                : task?.imagePath
                     ? [task.imagePath]
                     : [];
 
+    const uploadsRoot = path.resolve(process.cwd(), "uploads");
+
     return rawList
         .map((p) => {
-            const clean = String(p).replace(/\\/g, "/").replace(/^\/+/, "");
-            const rel = clean.startsWith("uploads/") ? clean : `uploads/${clean}`;
-            return path.join(process.cwd(), rel);
+            const clean = String(p ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+            if (!clean) return null;
+            const rel = clean.startsWith("uploads/") ? clean.slice("uploads/".length) : clean;
+            const fullPath = path.resolve(uploadsRoot, rel);
+
+            if (!fullPath.startsWith(uploadsRoot + path.sep) && fullPath !== uploadsRoot) {
+                return null;
+            }
+            return fullPath;
         })
-        .filter((fullPath) => fs.existsSync(fullPath));
+        .filter(
+            (fullPath): fullPath is string =>
+                fullPath !== null && fullPath.length > 0 && fs.existsSync(fullPath)
+        )
+        .slice(0, maxImages);
 }
 
-function extractTaskTargets(task: any): string[] {
+function extractTaskTargets(task: any, maxTargetsPerRun: number): string[] {
+    if (maxTargetsPerRun <= 0) return [];
+
     const list: string[] = [];
 
     if (Array.isArray(task?.targets)) {
@@ -51,11 +70,22 @@ function extractTaskTargets(task: any): string[] {
         if (fallback) list.push(fallback);
     }
 
-    return Array.from(new Set(list));
+    return Array.from(new Set(list)).slice(0, maxTargetsPerRun);
 }
 
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizePeer(targetId: string): string | number {
+    const trimmed = targetId.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+        const asNumber = Number(trimmed);
+        if (Number.isSafeInteger(asNumber)) {
+            return asNumber;
+        }
+    }
+    return trimmed;
 }
 
 export function makeTgClient(
@@ -115,6 +145,26 @@ async function safeDisconnect(client: TelegramClient): Promise<void> {
     }
 }
 
+function scheduleFloodWaitRetry(taskId: string, seconds: number): void {
+    const waitMs = (Math.max(Number(seconds) || 0, 1) + 5) * 1000;
+    console.warn(`FloodWait (${seconds}s) task ${taskId} uchun, ${Math.round(waitMs / 1000)}s kutiladi`);
+    stopTaskRunner(taskId);
+
+    const waiter = setTimeout(async () => {
+        activeWaiters.delete(taskId);
+        try {
+            const freshTask = await Task.findById(taskId);
+            if (freshTask && freshTask.isActive) {
+                await startTaskRunner(freshTask);
+            }
+        } catch (err) {
+            console.error(`Task ${taskId} FloodWait dan keyin tiklanmadi:`, err);
+        }
+    }, waitMs);
+
+    activeWaiters.set(taskId, waiter);
+}
+
 export async function getAccountDialogs(params: {
     apiId: number;
     apiHash: string;
@@ -169,7 +219,7 @@ export async function getAccountDialogs(params: {
                     dialogs.push({ id, title: name, username, type: "user" });
                 }
             } catch {
-                // Bitta dialogda xato bo'lsa, qolganlarini baribir o'qish davom etadi
+                // Bitta dialogda xato bo'lsa, qolganlarini o'qish davom etadi
             }
         }
 
@@ -190,7 +240,7 @@ async function sendToSingleTarget(
     message: string,
     files: string[]
 ): Promise<void> {
-    const peer = /^-?\d+$/.test(targetId) ? targetId : targetId;
+    const peer = normalizePeer(targetId);
     const text = String(message ?? "");
 
     if (files.length > 1) {
@@ -213,78 +263,109 @@ async function sendToSingleTarget(
 }
 
 async function executeTaskOnce(taskId: string): Promise<void> {
-    const task = await Task.findById(taskId);
-    if (!task || !task.isActive) return;
-
-    const owner = await User.findById(task.userId);
-    const apiId = Number(owner?.tgApiId || 0);
-    const apiHash = String(owner?.tgApiHash || "").trim();
-    const sessionString = String(owner?.tgSession || "").trim();
-
-    if (!apiId || !apiHash || !sessionString) {
-        console.warn(`Task ${taskId}: Telegram sessiya ulanmagan`);
+    if (runningTasks.has(taskId)) {
         return;
     }
-
-    const targetsToSend = extractTaskTargets(task);
-    if (targetsToSend.length === 0) {
-        console.warn(`Task ${taskId}: yuborish uchun manzil topilmadi`);
-        return;
-    }
-
-    const client = makeTgClient(apiId, apiHash, sessionString, {
-        noUpdates: true,
-    });
+    runningTasks.add(taskId);
 
     try {
-        await safeConnect(client);
-        const files = resolveLocalMediaPaths(task);
+        const task: any = await Task.findById(taskId);
+        if (!task || !task.isActive) return;
 
-        for (let i = 0; i < targetsToSend.length; i++) {
-            const targetId = targetsToSend[i];
-            try {
-                await sendToSingleTarget(client, targetId, task.message, files);
-            } catch (err: any) {
-                if (err?.seconds) {
-                    const waitMs = (Number(err.seconds) + 5) * 1000;
-                    console.warn(`FloodWait (${err.seconds}s) task ${taskId} uchun`);
-                    stopTaskRunner(taskId);
-                    setTimeout(() => {
-                        startTaskRunner(task);
-                    }, waitMs);
-                    return;
-                }
-                console.error(`Task ${taskId} (${targetId}) yuborish xatosi:`, err?.message || err);
-            }
+        const owner: any = await User.findById(task.userId);
+        if (!owner) {
+            console.warn(`Task ${taskId}: foydalanuvchi topilmadi`);
+            return;
+        }
 
-            if (i < targetsToSend.length - 1) {
-                await sleep(700);
+        const rule = getTariffRule(owner.plan);
+
+        if (isPlanExpired(owner.planExpiresAt)) {
+            console.warn(`Task ${taskId}: foydalanuvchi (${owner._id}) tarifi muddati tugagan`);
+            stopTaskRunner(taskId);
+            await Task.findByIdAndUpdate(taskId, { isActive: false });
+            return;
+        }
+
+        if (task.lastSentAt) {
+            const elapsedMs = Date.now() - new Date(task.lastSentAt).getTime();
+            if (elapsedMs < rule.cooldownMs) {
+                const remainSec = Math.ceil((rule.cooldownMs - elapsedMs) / 1000);
+                console.info(`Task ${taskId}: tarif cooldown hali tugamagan (${remainSec}s qoldi)`);
+                return;
             }
         }
 
-        await Task.findByIdAndUpdate(taskId, { lastSentAt: new Date() });
-    } catch (err: any) {
-        if (err?.seconds) {
-            const waitMs = (Number(err.seconds) + 5) * 1000;
-            console.warn(`FloodWait (${err.seconds}s) task ${taskId} uchun`);
-            stopTaskRunner(taskId);
-            setTimeout(() => {
-                startTaskRunner(task);
-            }, waitMs);
-        } else {
-            console.error(`Task ${taskId} xatosi:`, err?.message || err);
+        const apiId = Number(owner?.tgApiId || 0);
+        const apiHash = String(owner?.tgApiHash || "").trim();
+        const sessionString = String(owner?.tgSession || "").trim();
+
+        if (!apiId || !apiHash || !sessionString) {
+            console.warn(`Task ${taskId}: Telegram sessiya ulanmagan`);
+            return;
+        }
+
+        const targetsToSend = extractTaskTargets(task, rule.maxTargetsPerRun);
+        if (targetsToSend.length === 0) {
+            console.warn(`Task ${taskId}: yuborish uchun manzil topilmadi`);
+            return;
+        }
+
+        const client = makeTgClient(apiId, apiHash, sessionString, {
+            noUpdates: true,
+        });
+
+        try {
+            await safeConnect(client);
+            const files = resolveLocalMediaPaths(task, rule.maxImages);
+            let sentCount = 0;
+
+            for (let i = 0; i < targetsToSend.length; i++) {
+                const targetId = targetsToSend[i];
+                try {
+                    await sendToSingleTarget(client, targetId, task.message, files);
+                    sentCount++;
+                } catch (err: any) {
+                    if (err?.seconds) {
+                        scheduleFloodWaitRetry(taskId, Number(err.seconds));
+                        return;
+                    }
+                    console.error(`Task ${taskId} (${targetId}) yuborish xatosi:`, err?.message || err);
+                }
+
+                if (i < targetsToSend.length - 1) {
+                    await sleep(700);
+                }
+            }
+
+            if (sentCount > 0) {
+                await Task.findByIdAndUpdate(taskId, { lastSentAt: new Date() });
+            }
+        } catch (err: any) {
+            if (err?.seconds) {
+                scheduleFloodWaitRetry(taskId, Number(err.seconds));
+            } else {
+                console.error(`Task ${taskId} xatosi:`, err?.message || err);
+            }
+        } finally {
+            await safeDisconnect(client);
         }
     } finally {
-        await safeDisconnect(client);
+        runningTasks.delete(taskId);
     }
 }
 
-export function startTaskRunner(task: ITask): void {
+export async function startTaskRunner(task: ITask): Promise<void> {
     const id = String(task._id);
     stopTaskRunner(id);
 
     if (!task.isActive) return;
-    const delayMs = Math.max(task.intervalSec || 180, 60) * 1000;
+
+    const owner: any = await User.findById(task.userId);
+    const rule = getTariffRule(owner?.plan);
+
+    const requestedMs = Math.max(Number((task as any).intervalSec) || 0, 60) * 1000;
+    const delayMs = Math.max(requestedMs, rule.cooldownMs);
 
     void executeTaskOnce(id);
     const timer = setInterval(() => {
@@ -295,17 +376,23 @@ export function startTaskRunner(task: ITask): void {
 }
 
 export function stopTaskRunner(taskId: string): void {
-    const existing = activeTimers.get(taskId);
-    if (existing) {
-        clearInterval(existing);
+    const existingTimer = activeTimers.get(taskId);
+    if (existingTimer) {
+        clearInterval(existingTimer);
         activeTimers.delete(taskId);
+    }
+
+    const existingWaiter = activeWaiters.get(taskId);
+    if (existingWaiter) {
+        clearTimeout(existingWaiter);
+        activeWaiters.delete(taskId);
     }
 }
 
 export async function restoreActiveTasks(): Promise<void> {
     const tasks = await Task.find({ isActive: true });
     for (const t of tasks) {
-        startTaskRunner(t);
+        await startTaskRunner(t);
     }
     console.log(`${tasks.length} ta faol vazifa qayta ishga tushirildi`);
 }

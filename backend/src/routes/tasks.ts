@@ -1,12 +1,74 @@
 import { Router } from "express";
 import path from "path";
+import multer from "multer";
 import { requireAuth, AuthRequest } from "../middleware/auth";
 import { uploadImage } from "../config/upload";
 import { Task } from "../models/Task";
 import { startTaskRunner, stopTaskRunner } from "../services/runner";
+import { TARIFF_RULES } from "../config/tariffs"; // loyihadagi yo'liga moslang
+import type { PlanType } from "../types/broadcast";
 
 const router = Router();
 router.use(requireAuth);
+
+function resolveUserPlan(req: AuthRequest): PlanType {
+  const raw = String((req.user as any)?.plan || "free").trim().toLowerCase();
+  if (raw === "ultra" || raw === "vip") return "ultra";
+  if (raw === "pro") return "pro";
+  return "free";
+}
+
+function getMaxImagesForPlan(plan: PlanType): number {
+  if (plan === "ultra") return Number.MAX_SAFE_INTEGER;
+  const val = Number((TARIFF_RULES[plan] as any)?.maxImages);
+  return Number.isFinite(val) && val > 0 ? Math.floor(val) : 1;
+}
+
+function getMinIntervalSecForPlan(plan: PlanType): number {
+  if (plan === "ultra") return 60;
+  const rule = TARIFF_RULES[plan];
+  const fromCooldownSec =
+    typeof rule?.cooldownMs === "number" && rule.cooldownMs > 0
+      ? Math.max(1, Math.round(rule.cooldownMs / 1000))
+      : 120;
+  return fromCooldownSec;
+}
+
+function isPlanExpired(req: AuthRequest): boolean {
+  const anyUser = req.user as any;
+  const expiresAt = anyUser?.planExpiresAt || anyUser?.expiresAt;
+  if (!expiresAt) return false;
+  return new Date(expiresAt).getTime() <= Date.now();
+}
+
+function handleTaskImagesUpload(req: AuthRequest, res: any, next: any) {
+  const plan = resolveUserPlan(req);
+  const maxImages = getMaxImagesForPlan(plan);
+  const displayLimit = plan === "ultra" ? "cheklovsiz" : `${maxImages} ta`;
+
+  const uploader =
+    plan === "ultra"
+      ? uploadImage.array("images")
+      : uploadImage.array("images", maxImages);
+
+  uploader(req, res, (err: any) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === "LIMIT_UNEXPECTED_FILE" || err.code === "LIMIT_FILE_COUNT") {
+        const msg = `Rasm limiti ko‘payib ketdi! Tarif bo‘yicha maksimal limit: ${displayLimit}.`;
+        res.status(400).json({ error: msg, message: msg, maxImages });
+        return;
+      }
+      const msg = err.message || "Fayl yuklashda xatolik";
+      res.status(400).json({ error: msg, message: msg });
+      return;
+    }
+    if (err) {
+      next(err);
+      return;
+    }
+    next();
+  });
+}
 
 router.get("/", async (req: AuthRequest, res) => {
   const tasks = await Task.find({ userId: req.user!.id }).sort({ createdAt: -1 });
@@ -15,10 +77,20 @@ router.get("/", async (req: AuthRequest, res) => {
 
 router.post(
   "/",
-  uploadImage.array("images", 10),
+  handleTaskImagesUpload,
   async (req: AuthRequest, res) => {
     try {
       const { title, groupId, message, intervalSec, targets } = req.body;
+
+      if (isPlanExpired(req)) {
+        res.status(403).json({
+          error: "Tarif amal qilish muddati tugagan. Tarifni yangilang.",
+        });
+        return;
+      }
+
+      const userPlan = resolveUserPlan(req);
+      const rule = TARIFF_RULES[userPlan];
 
       let parsedTargets: Array<{ id: string; kind?: string; title?: string }> = [];
       if (targets) {
@@ -32,6 +104,10 @@ router.post(
         }
       }
 
+      if (userPlan !== "ultra" && parsedTargets.length > rule.maxTargetsPerRun) {
+        parsedTargets = parsedTargets.slice(0, rule.maxTargetsPerRun);
+      }
+
       const effectiveGroupId =
         String(groupId || "").trim() || String(parsedTargets[0]?.id || "");
 
@@ -40,21 +116,19 @@ router.post(
         return;
       }
 
-      const userPlan = String(req.user!.plan || "free").toLowerCase();
-      const isPro = userPlan === "pro" || userPlan === "ultra";
       const activeCount = await Task.countDocuments({
         userId: req.user!.id,
         isActive: true,
       });
 
-      if (!isPro && activeCount >= 1) {
+      if (userPlan === "free" && activeCount >= 1) {
         res.status(403).json({
-          error: "FREE tarifda faqat 1 ta faol vazifa ishlaydi. PRO tarifga o'ting.",
+          error: "FREE tarifda faqat 1 ta faol vazifa ishlaydi. PRO yoki ULTRA tarifga o'ting.",
         });
         return;
       }
 
-      const minInterval = isPro ? 60 : 120;
+      const minInterval = getMinIntervalSecForPlan(userPlan);
       const safeInterval = Math.max(Number(intervalSec) || minInterval, minInterval);
 
       const files = Array.isArray(req.files)
@@ -84,7 +158,7 @@ router.post(
 
 router.patch(
   "/:id",
-  uploadImage.array("images", 10),
+  handleTaskImagesUpload,
   async (req: AuthRequest, res) => {
     try {
       const existing = await Task.findOne({
@@ -96,9 +170,9 @@ router.patch(
         return;
       }
 
-      const userPlan = String(req.user!.plan || "free").toLowerCase();
-      const isPro = userPlan === "pro" || userPlan === "ultra";
-      const minInterval = isPro ? 60 : 120;
+      const userPlan = resolveUserPlan(req);
+      const rule = TARIFF_RULES[userPlan];
+      const minInterval = getMinIntervalSecForPlan(userPlan);
 
       const updateData: Record<string, any> = {};
 
@@ -134,6 +208,9 @@ router.patch(
           }
         } catch {
           parsedTargets = [];
+        }
+        if (userPlan !== "ultra" && parsedTargets.length > rule.maxTargetsPerRun) {
+          parsedTargets = parsedTargets.slice(0, rule.maxTargetsPerRun);
         }
         updateData.targets = parsedTargets;
         if (parsedTargets[0]?.id) {

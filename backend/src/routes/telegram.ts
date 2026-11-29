@@ -3,6 +3,7 @@ import { Api } from "telegram";
 import { requireAuth, AuthRequest } from "../middleware/auth";
 import { User } from "../models/User";
 import { getAccountDialogs, makeTgClient } from "../services/runner";
+import { TARIFF_RULES } from "../config/tariffs"; // loyihadagi yo'liga moslang
 
 const router = Router();
 router.use(requireAuth);
@@ -16,6 +17,13 @@ interface PendingAuth {
 }
 
 const pendingMap = new Map<string, PendingAuth>();
+
+function resolvePlan(raw?: string | null): "free" | "pro" | "ultra" {
+    const p = String(raw || "free").trim().toLowerCase();
+    if (p === "ultra" || p === "vip") return "ultra";
+    if (p === "pro") return "pro";
+    return "free";
+}
 
 function formatTgError(err: any, fallback: string): { status: number; message: string } {
     const raw = String(err?.errorMessage || err?.message || "");
@@ -35,11 +43,20 @@ router.get("/status", async (req: AuthRequest, res) => {
     try {
         const dbUser = await User.findById(req.user!.id);
         const hasSession = Boolean(String(dbUser?.tgSession || "").trim());
+        const hasApi =
+            Boolean(dbUser?.tgApiId) && Boolean(String(dbUser?.tgApiHash || "").trim());
+
+        const plan = resolvePlan((dbUser as any)?.plan);
+
         res.json({
             ok: true,
-            connected: hasSession,
+            connected: hasSession && hasApi,
+            phone: (dbUser as any)?.tgPhone || null,
             apiId: dbUser?.tgApiId || null,
-            hasApiHash: Boolean(String(dbUser?.tgApiHash || "").trim()),
+            hasApiHash: hasApi,
+            plan,
+            planExpiresAt: (dbUser as any)?.planExpiresAt || null,
+            tariffRule: TARIFF_RULES[plan],
         });
     } catch (err: any) {
         res.status(500).json({ error: err?.message || "Status olishda xato" });
@@ -55,7 +72,10 @@ router.post("/send-code", async (req: AuthRequest, res) => {
         const cleanPhone = String(phone || "").trim();
 
         if (!numericId || !cleanHash || !cleanPhone) {
-            res.status(400).json({ error: "apiId, apiHash va phone majburiy" });
+            res.status(400).json({
+                error: "apiId, apiHash va phone majburiy",
+                message: "apiId, apiHash va phone majburiy",
+            });
             return;
         }
 
@@ -67,7 +87,7 @@ router.post("/send-code", async (req: AuthRequest, res) => {
             cleanPhone
         );
 
-        const sessionString = client.session.save() as unknown as string;
+        const sessionString = String((client.session as any)?.save?.() || "").trim();
         await client.disconnect().catch(() => {});
 
         const loginKey = `${req.user!.id}-${Date.now()}`;
@@ -78,6 +98,8 @@ router.post("/send-code", async (req: AuthRequest, res) => {
             phoneCodeHash: sent.phoneCodeHash,
             sessionString,
         });
+
+        setTimeout(() => pendingMap.delete(loginKey), 10 * 60 * 1000);
 
         res.json({
             ok: true,
@@ -98,7 +120,10 @@ router.post("/verify-code", async (req: AuthRequest, res) => {
         const { loginKey, code, password } = req.body;
         const pending = pendingMap.get(loginKey);
         if (!pending) {
-            res.status(400).json({ error: "Kod sessiyasi eskirgan, qayta yuboring" });
+            res.status(400).json({
+                error: "Kod sessiyasi eskirgan, qayta yuboring",
+                message: "Kod sessiyasi eskirgan, qayta yuboring",
+            });
             return;
         }
 
@@ -118,40 +143,83 @@ router.post("/verify-code", async (req: AuthRequest, res) => {
                 })
             );
         } catch (err: any) {
-            if (err?.errorMessage === "SESSION_PASSWORD_NEEDED") {
-                if (!password) {
+            const msg = String(err?.errorMessage || err?.message || "");
+            console.log("[/verify-code] SignIn catch:", msg);
+
+            if (msg.includes("SESSION_PASSWORD_NEEDED")) {
+                const cleanPassword = String(password || "");
+                if (!cleanPassword) {
                     await client.disconnect().catch(() => {});
-                    res.status(401).json({
+                    res.status(200).json({
+                        ok: false,
                         needPassword: true,
                         error: "2FA parolni kiriting",
+                        message: "2FA parolni kiriting",
                     });
                     return;
                 }
+
                 const srp = await client.invoke(new Api.account.GetPassword());
-                const { computeCheck } = await import("telegram/Password");
-                const check = await computeCheck(srp, String(password));
-                await client.invoke(new Api.auth.CheckPassword({ password: check }));
+                const passwordModule: any = await import("telegram/Password");
+                const computeCheckFn =
+                    passwordModule.computeCheck || passwordModule.default?.computeCheck;
+                if (typeof computeCheckFn !== "function") {
+                    throw new Error("telegram/Password ichida computeCheck topilmadi");
+                }
+                const passwordCheck = await computeCheckFn(srp, cleanPassword);
+                await client.invoke(new Api.auth.CheckPassword({ password: passwordCheck }));
+                console.log("[/verify-code] 2FA parol muvaffaqiyatli tasdiqlandi");
             } else {
                 await client.disconnect().catch(() => {});
                 throw err;
             }
         }
 
-        const finalSession = client.session.save() as unknown as string;
+        const finalSession = String((client.session as any)?.save?.() || "").trim();
+        console.log("[/verify-code] finalSession uzunligi:", finalSession.length);
+
         await client.disconnect().catch(() => {});
         pendingMap.delete(loginKey);
+
+        if (!finalSession) {
+            res.status(400).json({
+                error: "Sessiya saqlanmadi (finalSession bo'sh)",
+                message: "Sessiya saqlanmadi (finalSession bo'sh)",
+            });
+            return;
+        }
 
         await User.findByIdAndUpdate(req.user!.id, {
             tgApiId: pending.apiId,
             tgApiHash: pending.apiHash,
             tgSession: finalSession,
+            tgPhone: pending.phone,
         });
 
-        res.json({ ok: true, message: "Telegram akkaunt muvaffaqiyatli ulandi" });
+        res.json({
+            ok: true,
+            connected: true,
+            message: "Telegram akkaunt muvaffaqiyatli ulandi",
+        });
     } catch (err: any) {
+        console.error("[/verify-code] xato:", err);
         if (client) await client.disconnect().catch(() => {});
         const formatted = formatTgError(err, "Tasdiqlashda xato");
         res.status(formatted.status).json({ error: formatted.message, message: formatted.message });
+    }
+});
+
+router.post("/disconnect", async (req: AuthRequest, res) => {
+    try {
+        await User.findByIdAndUpdate(req.user!.id, {
+            tgApiId: null,
+            tgApiHash: "",
+            tgSession: "",
+            tgPhone: "",
+        });
+        res.json({ ok: true, message: "Telegram akkaunt uzildi" });
+    } catch (err: any) {
+        res.status(500).json({ error: err?.message || "Uzishda xato" });
     }
 });
 
@@ -161,29 +229,21 @@ async function handleFetchDialogs(req: AuthRequest, res: any) {
         const body = req.body || {};
         const query = req.query || {};
 
+        const sessionString = String(body.sessionString ?? dbUser?.tgSession ?? "").trim();
+        if (!sessionString) {
+            const msg = "Telegram akkaunt ulanmagan. Avval akkauntni ulang.";
+            res.status(400).json({ error: msg, message: msg, needConnect: true });
+            return;
+        }
+
         const rawApiId = body.apiId ?? body.api_id ?? query.apiId ?? dbUser?.tgApiId;
         const rawApiHash = body.apiHash ?? body.api_hash ?? query.apiHash ?? dbUser?.tgApiHash;
-
         const apiId = Number(rawApiId || 0);
         const apiHash = String(rawApiHash || "").trim();
 
-        console.log("[/api/telegram/dialogs] kelgan ma'lumot:", {
-            method: req.method,
-            userId: req.user?.id,
-            body: req.body,
-            query: req.query,
-            dbApiId: dbUser?.tgApiId,
-            dbHasApiHash: Boolean(dbUser?.tgApiHash),
-            dbHasSession: Boolean(dbUser?.tgSession),
-            resolvedApiId: apiId,
-            resolvedApiHash: apiHash ? `${apiHash.slice(0, 6)}...` : "",
-        });
-
         if (!apiId || !apiHash) {
-            res.status(400).json({
-                error: "API ID va API Hash kiriting",
-                message: "API ID va API Hash kiriting",
-            });
+            const msg = "API ID va API Hash saqlanmagan. Telegramni qayta ulang.";
+            res.status(400).json({ error: msg, message: msg, needConnect: true });
             return;
         }
 
@@ -192,15 +252,6 @@ async function handleFetchDialogs(req: AuthRequest, res: any) {
                 tgApiId: apiId,
                 tgApiHash: apiHash,
             });
-        }
-
-        const sessionString = String(body.sessionString ?? dbUser?.tgSession ?? "").trim();
-        if (!sessionString) {
-            res.status(400).json({
-                error: "API ID va API Hash qabul qilindi, lekin Telegram sessiya (tgSession) topilmadi.",
-                message: "API ID va API Hash qabul qilindi, lekin Telegram sessiya (tgSession) topilmadi.",
-            });
-            return;
         }
 
         const data = await getAccountDialogs({ apiId, apiHash, sessionString });
