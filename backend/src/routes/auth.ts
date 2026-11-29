@@ -7,38 +7,38 @@ import {
     requireAuth,
     AuthRequest,
 } from "../middleware/auth";
-import { TARIFF_RULES } from "../config/tariffs";
+import {
+    TARIFF_RULES,
+    getTariffRule,
+    getPlanExpiresAt,
+    isPlanExpired,
+} from "../config/tariffs";
+import type { PlanType } from "../types/broadcast";
 
 const router = Router();
 
-function normalizePlan(raw?: string | null): "free" | "pro" | "ultra" {
+function normalizePlan(raw?: string | null): PlanType {
     const p = String(raw || "free").trim().toLowerCase();
     if (p === "ultra" || p === "vip") return "ultra";
     if (p === "pro") return "pro";
     return "free";
 }
 
-function calcExpiresAt(plan: "free" | "pro" | "ultra", fromDate = new Date()): Date {
-    const days = TARIFF_RULES[plan]?.durationDays ?? 30;
-    return new Date(fromDate.getTime() + days * 24 * 60 * 60 * 1000);
-}
-
 async function syncExpiredPlan(userDoc: any) {
     if (!userDoc) return userDoc;
     const plan = normalizePlan(userDoc.plan);
 
-    if (userDoc.planExpiresAt && new Date(userDoc.planExpiresAt).getTime() <= Date.now()) {
-        if (plan !== "free") {
-            userDoc.plan = "free";
-            userDoc.planExpiresAt = calcExpiresAt("free");
-            await userDoc.save();
-        }
+    if (plan !== "free" && isPlanExpired(userDoc.planExpiresAt)) {
+        userDoc.plan = "free";
+        userDoc.planExpiresAt = getPlanExpiresAt("free");
+        await userDoc.save();
     }
     return userDoc;
 }
 
 function buildUserPayload(user: any) {
     const plan = normalizePlan(user.plan);
+    const tariffRule = getTariffRule(plan);
     return {
         id: user._id,
         name: user.name,
@@ -46,7 +46,8 @@ function buildUserPayload(user: any) {
         role: user.role,
         plan,
         planExpiresAt: user.planExpiresAt,
-        tariffRule: TARIFF_RULES[plan],
+        tariffRule,
+        tariffs: TARIFF_RULES,
     };
 }
 
@@ -75,15 +76,15 @@ router.post("/register", async (req, res) => {
 
         const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
         const isAdmin = Boolean(adminEmail && email === adminEmail);
-        const plan: "free" | "pro" | "ultra" = isAdmin ? "ultra" : "free";
+        const plan: PlanType = isAdmin ? "ultra" : "free";
 
-        const created = await User.create({
+        const created: any = await User.create({
             name: name || email.split("@")[0],
             email,
             passwordHash: hashPassword(password),
             role: isAdmin ? "admin" : "user",
-            plan,
-            planExpiresAt: calcExpiresAt(plan),
+            plan: plan as any,
+            planExpiresAt: getPlanExpiresAt(plan),
         });
 
         const token = signToken({
@@ -129,6 +130,7 @@ router.post("/login", async (req, res) => {
         if (adminEmail && email === adminEmail && user.role !== "admin") {
             user.role = "admin";
             user.plan = "ultra";
+            user.planExpiresAt = getPlanExpiresAt("ultra");
             await user.save();
         }
 
