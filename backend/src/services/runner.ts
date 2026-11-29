@@ -33,6 +33,31 @@ function resolveLocalMediaPaths(task: any): string[] {
         .filter((fullPath) => fs.existsSync(fullPath));
 }
 
+function extractTaskTargets(task: any): string[] {
+    const list: string[] = [];
+
+    if (Array.isArray(task?.targets)) {
+        for (const item of task.targets) {
+            const val =
+                typeof item === "string"
+                    ? item.trim()
+                    : String(item?.id ?? item?.chatId ?? item?.peerId ?? "").trim();
+            if (val) list.push(val);
+        }
+    }
+
+    if (list.length === 0 && task?.groupId) {
+        const fallback = String(task.groupId).trim();
+        if (fallback) list.push(fallback);
+    }
+
+    return Array.from(new Set(list));
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function makeTgClient(
     apiId: number,
     apiHash: string,
@@ -159,6 +184,31 @@ export async function getAccountDialogs(params: {
     }
 }
 
+async function sendToSingleTarget(
+    client: TelegramClient,
+    targetId: string,
+    message: string,
+    files: string[]
+): Promise<void> {
+    const peer = /^-?\d+$/.test(targetId) ? targetId : targetId;
+
+    if (files.length > 1) {
+        await client.sendMessage(peer, {
+            message,
+            file: files,
+        });
+    } else if (files.length === 1) {
+        await client.sendMessage(peer, {
+            message,
+            file: files[0],
+        });
+    } else {
+        await client.sendMessage(peer, {
+            message,
+        });
+    }
+}
+
 async function executeTaskOnce(taskId: string): Promise<void> {
     const task = await Task.findById(taskId);
     if (!task || !task.isActive) return;
@@ -173,31 +223,40 @@ async function executeTaskOnce(taskId: string): Promise<void> {
         return;
     }
 
+    const targetsToSend = extractTaskTargets(task);
+    if (targetsToSend.length === 0) {
+        console.warn(`Task ${taskId}: yuborish uchun manzil topilmadi`);
+        return;
+    }
+
     const client = makeTgClient(apiId, apiHash, sessionString, {
         noUpdates: true,
     });
 
     try {
         await safeConnect(client);
-
-        const rawGroup = String(task.groupId).trim();
-        const targetPeer = /^-?\d+$/.test(rawGroup) ? rawGroup : rawGroup;
         const files = resolveLocalMediaPaths(task);
 
-        if (files.length > 1) {
-            await client.sendMessage(targetPeer, {
-                message: task.message,
-                file: files,
-            });
-        } else if (files.length === 1) {
-            await client.sendMessage(targetPeer, {
-                message: task.message,
-                file: files[0],
-            });
-        } else {
-            await client.sendMessage(targetPeer, {
-                message: task.message,
-            });
+        for (let i = 0; i < targetsToSend.length; i++) {
+            const targetId = targetsToSend[i];
+            try {
+                await sendToSingleTarget(client, targetId, task.message, files);
+            } catch (err: any) {
+                if (err?.seconds) {
+                    const waitMs = (Number(err.seconds) + 5) * 1000;
+                    console.warn(`FloodWait (${err.seconds}s) task ${taskId} uchun`);
+                    stopTaskRunner(taskId);
+                    setTimeout(() => {
+                        startTaskRunner(task);
+                    }, waitMs);
+                    return;
+                }
+                console.error(`Task ${taskId} (${targetId}) yuborish xatosi:`, err?.message || err);
+            }
+
+            if (i < targetsToSend.length - 1) {
+                await sleep(700);
+            }
         }
 
         await Task.findByIdAndUpdate(taskId, { lastSentAt: new Date() });
