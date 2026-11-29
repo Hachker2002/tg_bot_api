@@ -191,20 +191,23 @@ async function sendToSingleTarget(
     files: string[]
 ): Promise<void> {
     const peer = /^-?\d+$/.test(targetId) ? targetId : targetId;
+    const text = String(message ?? "");
 
     if (files.length > 1) {
         await client.sendMessage(peer, {
-            message,
+            message: text,
             file: files,
+            forceDocument: false,
         });
     } else if (files.length === 1) {
         await client.sendMessage(peer, {
-            message,
+            message: text,
             file: files[0],
+            forceDocument: false,
         });
     } else {
         await client.sendMessage(peer, {
-            message,
+            message: text,
         });
     }
 }
