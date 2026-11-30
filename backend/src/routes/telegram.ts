@@ -8,6 +8,9 @@ import { TARIFF_RULES } from "../config/tariffs"; // loyihadagi yo'liga moslang
 const router = Router();
 router.use(requireAuth);
 
+const MAX_MESSAGES_LIMIT = 50;
+const DEFAULT_MESSAGES_LIMIT = 25;
+
 interface PendingAuth {
     apiId: number;
     apiHash: string;
@@ -38,6 +41,7 @@ function formatTgError(err: any, fallback: string): { status: number; message: s
         message: raw || fallback,
     };
 }
+
 function parsePeerId(rawId: string): string | number {
     const trimmed = String(rawId || "").trim();
     if (/^-?\d+$/.test(trimmed)) {
@@ -47,88 +51,167 @@ function parsePeerId(rawId: string): string | number {
     return trimmed;
 }
 
-router.get("/dialogs/:dialogId/messages", async (req: AuthRequest, res) => {
-    let client: ReturnType<typeof makeTgClient> | null = null;
+async function resolveTelegramPeer(client: any, dialogId: string, username?: string) {
+    const cleanUsername = String(username || "").replace(/^@+/, "").trim();
+    if (cleanUsername) {
+        try {
+            return await client.getInputEntity(cleanUsername);
+        } catch {
+            // username orqali topilmasa ID bilan davom etamiz
+        }
+    }
+
+    const parsed = parsePeerId(dialogId);
     try {
+        return await client.getInputEntity(parsed as any);
+    } catch {
+        // Entity keshda bo'lmasa, dialoglarni tortib qayta urinib ko'ramiz
+        await client.getDialogs({ limit: 100 }).catch(() => {});
+        return await client.getInputEntity(parsed as any);
+    }
+}
+
+async function fetchDialogMessagesFromTelegram(params: {
+    apiId: number;
+    apiHash: string;
+    sessionString: string;
+    dialogId: string;
+    username?: string;
+    limit: number;
+    beforeId?: number;
+    offset: number;
+}) {
+    const { apiId, apiHash, sessionString, dialogId, username, limit, beforeId, offset } = params;
+    const client = makeTgClient(apiId, apiHash, sessionString);
+
+    try {
+        await client.connect();
+        const entity = await resolveTelegramPeer(client, dialogId, username);
+
+        const rawMsgs = await client.getMessages(entity, {
+            limit,
+            ...(beforeId ? { maxId: beforeId } : { addOffset: offset }),
+        });
+
+        const list = Array.isArray(rawMsgs) ? rawMsgs : [];
+        // Telegram odatda eng yangidan eskiga qaytaradi -> eski -> yangi tartibga o'tkazamiz
+        const ordered = [...list].reverse();
+
+        const result = [];
+        for (let idx = 0; idx < ordered.length; idx++) {
+            const m: any = ordered[idx];
+            const hasPhoto = Boolean(m?.photo || m?.media?.photo);
+            const hasVideo = Boolean(
+                m?.video ||
+                (m?.document &&
+                    Array.isArray(m.document.attributes) &&
+                    m.document.attributes.some((a: any) => a?.className === "DocumentAttributeVideo"))
+            );
+
+            const type = hasVideo ? "video" : hasPhoto ? "image" : "text";
+            const text = String(m?.message ?? m?.text ?? "");
+            const dateSec = Number(m?.date || 0);
+            const time = dateSec
+                ? new Date(dateSec * 1000).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                  })
+                : "Bugun";
+
+            let mediaUrl: string | undefined;
+            if (hasPhoto) {
+                try {
+                    const downloaded = await client.downloadMedia(m, {});
+                    if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+                        mediaUrl = `data:image/jpeg;base64,${downloaded.toString("base64")}`;
+                    }
+                } catch {
+                    // rasm yuklanmasa placeholder qoladi
+                }
+            }
+
+            result.push({
+                id: String(m?.id ?? `${dialogId}_${idx}`),
+                type,
+                text,
+                mediaUrl,
+                time,
+                outgoing: Boolean(m?.out),
+            });
+        }
+
+        return result;
+    } finally {
+        await client.disconnect().catch(() => {});
+    }
+}
+
+router.get("/dialogs/:dialogId/messages", async (req: AuthRequest, res) => {
+    try {
+        const dialogId = String(req.params.dialogId || "").trim();
+        if (!dialogId) {
+            return res.status(400).json({ message: "dialogId majburiy" });
+        }
+
+        const username = String(req.query.username || "").trim();
+
+        const rawLimit = Number(req.query.limit);
+        const limit = Number.isFinite(rawLimit)
+            ? Math.min(Math.max(Math.floor(rawLimit), 1), MAX_MESSAGES_LIMIT)
+            : DEFAULT_MESSAGES_LIMIT;
+
+        const beforeIdRaw = req.query.beforeId ? Number(req.query.beforeId) : undefined;
+        const beforeId =
+            typeof beforeIdRaw === "number" && Number.isFinite(beforeIdRaw) && beforeIdRaw > 0
+                ? Math.floor(beforeIdRaw)
+                : undefined;
+
+        const rawOffset = Number(req.query.offset);
+        const offset =
+            !beforeId && Number.isFinite(rawOffset) && rawOffset >= 0
+                ? Math.floor(rawOffset)
+                : 0;
+
         const dbUser = await User.findById(req.user!.id);
         const sessionString = String(dbUser?.tgSession || "").trim();
         const apiId = Number(dbUser?.tgApiId || 0);
         const apiHash = String(dbUser?.tgApiHash || "").trim();
 
         if (!sessionString || !apiId || !apiHash) {
-            res.status(400).json({
-                error: "Telegram akkaunt ulanmagan. Avval akkauntni ulang.",
+            return res.status(400).json({
                 message: "Telegram akkaunt ulanmagan. Avval akkauntni ulang.",
                 needConnect: true,
             });
-            return;
         }
 
-        const dialogId = String(req.params.dialogId || "").trim();
-        if (!dialogId) {
-            res.status(400).json({ error: "dialogId majburiy", message: "dialogId majburiy" });
-            return;
-        }
+        const messages = await fetchDialogMessagesFromTelegram({
+            apiId,
+            apiHash,
+            sessionString,
+            dialogId,
+            username,
+            limit,
+            beforeId,
+            offset,
+        });
 
-        client = makeTgClient(apiId, apiHash, sessionString);
-        await client.connect();
+        const hasMore = messages.length >= limit;
 
-        const peer = parsePeerId(dialogId);
-        const rawMessages: any[] = await client.getMessages(peer, { limit: 30 });
-
-        const mapped = [];
-        for (const m of rawMessages || []) {
-            if (!m) continue;
-
-            const hasPhoto = Boolean(m.photo);
-            const hasVideo = Boolean(
-                m.video ||
-                (m.document && String(m.document.mimeType || "").startsWith("video/"))
-            );
-
-            let mediaUrl: string | undefined;
-            if (hasPhoto && m.photo) {
-                try {
-                    const buf = await client.downloadMedia(m.photo, {});
-                    if (Buffer.isBuffer(buf) && buf.length > 0) {
-                        mediaUrl = `data:image/jpeg;base64,${buf.toString("base64")}`;
-                    }
-                } catch {
-                    mediaUrl = undefined;
-                }
-            }
-
-            const type: "text" | "image" | "video" = hasPhoto
-                ? "image"
-                : hasVideo
-                    ? "video"
-                    : "text";
-
-            const timeStr = m.date
-                ? new Date(Number(m.date) * 1000).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                })
-                : "";
-
-            mapped.push({
-                id: String(m.id),
-                type,
-                text: String(m.message || ""),
-                mediaUrl,
-                time: timeStr,
-                outgoing: Boolean(m.out),
-            });
-        }
-
-        await client.disconnect().catch(() => {});
-        res.json({ ok: true, messages: mapped.reverse() });
+        return res.json({
+            ok: true,
+            messages,
+            hasMore,
+            limit,
+        });
     } catch (err: any) {
-        if (client) await client.disconnect().catch(() => {});
-        const formatted = formatTgError(err, "Xabarlarni olishda xato");
-        res.status(formatted.status).json({ error: formatted.message, message: formatted.message });
+        const formatted = formatTgError(err, "Xabarlarni olishda xatolik");
+        return res.status(formatted.status).json({
+            error: formatted.message,
+            message: formatted.message,
+        });
     }
 });
+
 router.get("/status", async (req: AuthRequest, res) => {
     try {
         const dbUser = await User.findById(req.user!.id);
