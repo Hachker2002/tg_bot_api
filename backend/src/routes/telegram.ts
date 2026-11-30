@@ -10,6 +10,7 @@ router.use(requireAuth);
 
 const MAX_MESSAGES_LIMIT = 50;
 const DEFAULT_MESSAGES_LIMIT = 25;
+const MEDIA_CACHE_TTL_MS = 10 * 60 * 1000;
 
 interface PendingAuth {
     apiId: number;
@@ -20,6 +21,7 @@ interface PendingAuth {
 }
 
 const pendingMap = new Map<string, PendingAuth>();
+const mediaCache = new Map<string, { expiresAt: number; dataUrl: string }>();
 
 function resolvePlan(raw?: string | null): "free" | "pro" | "ultra" {
     const p = String(raw || "free").trim().toLowerCase();
@@ -71,6 +73,31 @@ async function resolveTelegramPeer(client: any, dialogId: string, username?: str
     }
 }
 
+async function getCachedPhotoDataUrl(
+    client: any,
+    dialogId: string,
+    msg: any
+): Promise<string | undefined> {
+    const cacheKey = `${dialogId}:${String(msg?.id ?? "")}`;
+    const now = Date.now();
+    const cached = mediaCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+        return cached.dataUrl;
+    }
+
+    try {
+        const downloaded = await client.downloadMedia(msg, {});
+        if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+            const dataUrl = `data:image/jpeg;base64,${downloaded.toString("base64")}`;
+            mediaCache.set(cacheKey, { expiresAt: now + MEDIA_CACHE_TTL_MS, dataUrl });
+            return dataUrl;
+        }
+    } catch {
+        // rasm yuklanmasa placeholder qoladi
+    }
+    return undefined;
+}
+
 async function fetchDialogMessagesFromTelegram(params: {
     apiId: number;
     apiHash: string;
@@ -118,17 +145,9 @@ async function fetchDialogMessagesFromTelegram(params: {
                   })
                 : "Bugun";
 
-            let mediaUrl: string | undefined;
-            if (hasPhoto) {
-                try {
-                    const downloaded = await client.downloadMedia(m, {});
-                    if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
-                        mediaUrl = `data:image/jpeg;base64,${downloaded.toString("base64")}`;
-                    }
-                } catch {
-                    // rasm yuklanmasa placeholder qoladi
-                }
-            }
+            const mediaUrl = hasPhoto
+                ? await getCachedPhotoDataUrl(client, dialogId, m)
+                : undefined;
 
             result.push({
                 id: String(m?.id ?? `${dialogId}_${idx}`),
