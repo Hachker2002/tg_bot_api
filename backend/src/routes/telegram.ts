@@ -38,7 +38,97 @@ function formatTgError(err: any, fallback: string): { status: number; message: s
         message: raw || fallback,
     };
 }
+function parsePeerId(rawId: string): string | number {
+    const trimmed = String(rawId || "").trim();
+    if (/^-?\d+$/.test(trimmed)) {
+        const asNum = Number(trimmed);
+        return Number.isSafeInteger(asNum) ? asNum : trimmed;
+    }
+    return trimmed;
+}
 
+router.get("/dialogs/:dialogId/messages", async (req: AuthRequest, res) => {
+    let client: ReturnType<typeof makeTgClient> | null = null;
+    try {
+        const dbUser = await User.findById(req.user!.id);
+        const sessionString = String(dbUser?.tgSession || "").trim();
+        const apiId = Number(dbUser?.tgApiId || 0);
+        const apiHash = String(dbUser?.tgApiHash || "").trim();
+
+        if (!sessionString || !apiId || !apiHash) {
+            res.status(400).json({
+                error: "Telegram akkaunt ulanmagan. Avval akkauntni ulang.",
+                message: "Telegram akkaunt ulanmagan. Avval akkauntni ulang.",
+                needConnect: true,
+            });
+            return;
+        }
+
+        const dialogId = String(req.params.dialogId || "").trim();
+        if (!dialogId) {
+            res.status(400).json({ error: "dialogId majburiy", message: "dialogId majburiy" });
+            return;
+        }
+
+        client = makeTgClient(apiId, apiHash, sessionString);
+        await client.connect();
+
+        const peer = parsePeerId(dialogId);
+        const rawMessages: any[] = await client.getMessages(peer, { limit: 30 });
+
+        const mapped = [];
+        for (const m of rawMessages || []) {
+            if (!m) continue;
+
+            const hasPhoto = Boolean(m.photo);
+            const hasVideo = Boolean(
+                m.video ||
+                (m.document && String(m.document.mimeType || "").startsWith("video/"))
+            );
+
+            let mediaUrl: string | undefined;
+            if (hasPhoto && m.photo) {
+                try {
+                    const buf = await client.downloadMedia(m.photo, {});
+                    if (Buffer.isBuffer(buf) && buf.length > 0) {
+                        mediaUrl = `data:image/jpeg;base64,${buf.toString("base64")}`;
+                    }
+                } catch {
+                    mediaUrl = undefined;
+                }
+            }
+
+            const type: "text" | "image" | "video" = hasPhoto
+                ? "image"
+                : hasVideo
+                    ? "video"
+                    : "text";
+
+            const timeStr = m.date
+                ? new Date(Number(m.date) * 1000).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                })
+                : "";
+
+            mapped.push({
+                id: String(m.id),
+                type,
+                text: String(m.message || ""),
+                mediaUrl,
+                time: timeStr,
+                outgoing: Boolean(m.out),
+            });
+        }
+
+        await client.disconnect().catch(() => {});
+        res.json({ ok: true, messages: mapped.reverse() });
+    } catch (err: any) {
+        if (client) await client.disconnect().catch(() => {});
+        const formatted = formatTgError(err, "Xabarlarni olishda xato");
+        res.status(formatted.status).json({ error: formatted.message, message: formatted.message });
+    }
+});
 router.get("/status", async (req: AuthRequest, res) => {
     try {
         const dbUser = await User.findById(req.user!.id);
