@@ -1,4 +1,6 @@
 import { Router } from "express";
+import crypto from "crypto";
+import nodemailer from "nodemailer";
 import { User } from "../models/User";
 import {
     hashPassword,
@@ -51,6 +53,36 @@ function buildUserPayload(user: any) {
     };
 }
 
+async function sendResetEmail(toEmail: string, code: string) {
+    const host = process.env.SMTP_HOST?.trim();
+    const port = Number(process.env.SMTP_PORT || 587);
+    const user = process.env.SMTP_USER?.trim();
+    const pass = process.env.SMTP_PASS?.replace(/\s+/g, "");
+
+    console.log("SMTP DEBUG:", { host, port, user, passLength: pass?.length });
+
+    if (!host || !user || !pass) {
+        console.log(`[RESET CODE] ${toEmail} uchun tasdiqlash kodi: ${code}`);
+        return;
+    }
+
+    const transporter = nodemailer.createTransport({
+        host,
+        port,
+        secure: port === 465,
+        auth: { user, pass },
+    });
+
+    await transporter.verify();
+    await transporter.sendMail({
+        from: `"Elon Joyla" <${process.env.SMTP_FROM?.trim() || user}>`,
+        to: toEmail,
+        subject: "Parolni tiklash kodi",
+        text: `Parolni tiklash uchun tasdiqlash kodingiz: ${code}. Kod 10 daqiqa amal qiladi.`,
+        html: `<p>Parolni tiklash uchun tasdiqlash kodingiz:</p><h2>${code}</h2><p>Kod 10 daqiqa amal qiladi.</p>`,
+    });
+}
+
 // Ro'yxatdan o'tish: POST /api/auth/register
 router.post("/register", async (req, res) => {
     try {
@@ -99,6 +131,90 @@ router.post("/register", async (req, res) => {
     } catch (err) {
         console.error("Register xatosi:", err);
         res.status(500).json({ error: "Ro'yxatdan o'tishda xatolik yuz berdi" });
+    }
+});
+
+// 1. Emailga 6 xonali kod yuborish: POST /api/auth/forgot-password
+router.post("/forgot-password", async (req, res) => {
+    try {
+        const normalizedEmail = String(req.body?.email || "").toLowerCase().trim();
+        if (!normalizedEmail) {
+            res.status(400).json({ error: "Emailni kiriting" });
+            return;
+        }
+
+        const user: any = await User.findOne({ email: normalizedEmail });
+        if (!user) {
+            res.status(404).json({ error: "Bu email bilan foydalanuvchi topilmadi" });
+            return;
+        }
+
+        const code = String(crypto.randomInt(100000, 999999));
+        user.resetCode = code;
+        user.resetCodeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+        await user.save();
+
+        await sendResetEmail(normalizedEmail, code);
+        res.json({
+            ok: true,
+            message: "Tasdiqlash kodi emailingizga yuborildi",
+        });
+    } catch (err: any) {
+        console.error("Forgot password xatosi:", err);
+        res.status(500).json({ error: err?.message || "Kod yuborishda xatolik" });
+    }
+});
+
+// 2. Kodni tekshirib, yangi parolga almashtirish: POST /api/auth/reset-password
+router.post("/reset-password", async (req, res) => {
+    try {
+        const normalizedEmail = String(req.body?.email || "").toLowerCase().trim();
+        const code = String(req.body?.code || "").trim();
+        const newPassword = String(req.body?.newPassword || "");
+
+        if (!normalizedEmail || !code || !newPassword) {
+            res.status(400).json({ error: "Email, tasdiqlash kodi va yangi parol majburiy" });
+            return;
+        }
+
+        if (newPassword.length < 6) {
+            res.status(400).json({ error: "Yangi parol kamida 6 ta belgidan iborat bo'lishi kerak" });
+            return;
+        }
+
+        const user: any = await User.findOne({ email: normalizedEmail });
+        if (!user) {
+            res.status(404).json({ error: "Foydalanuvchi topilmadi" });
+            return;
+        }
+
+        const savedCode = String(user.resetCode || "");
+        const expiresAt = user.resetCodeExpiresAt
+            ? new Date(user.resetCodeExpiresAt).getTime()
+            : 0;
+
+        if (!savedCode || savedCode !== code) {
+            res.status(400).json({ error: "Tasdiqlash kodi noto'g'ri" });
+            return;
+        }
+
+        if (!expiresAt || expiresAt <= Date.now()) {
+            res.status(400).json({ error: "Kodning amal qilish muddati tugagan" });
+            return;
+        }
+
+        user.passwordHash = hashPassword(newPassword);
+        user.resetCode = null;
+        user.resetCodeExpiresAt = null;
+        await user.save();
+
+        res.json({
+            ok: true,
+            message: "Parol muvaffaqiyatli yangilandi",
+        });
+    } catch (err: any) {
+        console.error("Reset password xatosi:", err);
+        res.status(500).json({ error: err?.message || "Parolni yangilashda xatolik" });
     }
 });
 
